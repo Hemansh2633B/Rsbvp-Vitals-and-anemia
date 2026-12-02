@@ -161,3 +161,221 @@ export interface LiveState {
   recent_motion_level?: number | null
   n_motion_segments?: number | null
 }
+
+// ---------------------------------------------------------------------------
+// Phase 9 migration endpoints (adapted to the existing backend; no duplicate
+// routes). Existing /api/analyze, /api/devices, /api/runs, /ws/live are kept.
+// ---------------------------------------------------------------------------
+
+export interface EngineInfo {
+  available: boolean
+  reason?: string
+  algorithms: string[]
+  engine_version: string
+  note?: string
+}
+
+export interface EngineConfig {
+  [engine: string]: EngineInfo
+}
+
+export interface MethodInfo {
+  engine: string
+  algorithms: string[]
+  available: boolean
+  engine_version: string
+}
+
+export interface SessionStartResponse {
+  session_id: string
+  camera_opened: boolean
+  camera_index: number
+}
+
+export interface SessionStatus {
+  session_id: string
+  camera: {
+    opened: boolean
+    fps: number
+    dropped_frames: number
+    total_frames: number
+    buffer_size: number
+    error: string | null
+  }
+  face_tracking: {
+    lost_consecutive: number
+    face_lost: boolean
+  }
+  roi: {
+    total_frames: number
+    valid_counts: Record<string, number>
+    invalid_counts: Record<string, number>
+  }
+}
+
+export interface SessionStopResponse {
+  session_id: string
+  stopped: boolean
+  total_frames: number
+  roi_valid_counts: Record<string, number>
+  roi_invalid_counts: Record<string, number>
+}
+
+export interface InferenceRecord {
+  recording_id: string
+  timestamp_s: number
+  algorithm: string
+  roi: string
+  estimated_hr_bpm: number | null
+  signal_quality: string
+  sampling_rate_hz: number | null
+  backend: string
+  backend_version: string
+  model_checkpoint: string | null
+  configuration_hash: string
+  window_end_s: number | null
+  participant_id: string | null
+  backend_output_type: string
+  schema_version: string
+  session_id: string | null
+  config_id: string | null
+  measurement_available: boolean
+  engine: string | null
+  engine_version: string | null
+  model_version: string | null
+  window_duration_s: number | null
+}
+
+export interface InferenceResponse {
+  session_id: string
+  algorithm: string
+  engine: string
+  windows_total: number
+  windows_with_measurement: number
+  windows_rejected: number
+  rejection_reasons: Record<string, number>
+  latency_s: number
+  errors: string[]
+  records: InferenceRecord[]
+}
+
+export interface BenchmarkAvailability {
+  windows_total: number
+  windows_with_estimate: number
+  estimate_availability: number | null
+  windows_quality_ok: number
+  windows_low_quality: number
+  quality_ok_fraction: number | null
+  windows_rejected_or_unavailable: number
+  rejection_or_unavailability_reasons: Record<string, number>
+}
+
+export interface BenchmarkResponse {
+  fixture: string
+  backend: string
+  algorithm: string
+  records: InferenceRecord[]
+  availability: BenchmarkAvailability
+  latency_s: Record<string, number>
+  warnings: string[]
+}
+
+export interface AnemiaAnalyzeResponse {
+  module: string
+  independent_of_toolbox: boolean
+  checks: string[]
+  no_claims: string[]
+  note: string
+}
+
+export function getConfig(): Promise<EngineConfig> {
+  return fetch('/api/config').then((r) => asJson<EngineConfig>(r))
+}
+
+export function getEngineMethods(
+  engine: string,
+): Promise<MethodInfo> {
+  return fetch(`/api/engine/methods?engine=${encodeURIComponent(engine)}`).then(
+    (r) => asJson<MethodInfo>(r),
+  )
+}
+
+export function startSession(
+  cameraIndex: number,
+): Promise<SessionStartResponse> {
+  return fetch(
+    `/api/session/start?camera_index=${encodeURIComponent(String(cameraIndex))}`,
+    { method: 'POST' },
+  ).then((r) => asJson<SessionStartResponse>(r))
+}
+
+export function stopSession(sessionId: string): Promise<SessionStopResponse> {
+  return fetch(
+    `/api/session/stop?session_id=${encodeURIComponent(sessionId)}`,
+    { method: 'POST' },
+  ).then((r) => asJson<SessionStopResponse>(r))
+}
+
+export function getSessionStatus(
+  sessionId: string,
+): Promise<SessionStatus> {
+  return fetch(
+    `/api/session/status?session_id=${encodeURIComponent(sessionId)}`,
+  ).then((r) => asJson<SessionStatus>(r))
+}
+
+export function runInference({
+  algorithm,
+  sessionId,
+  engine,
+  windowSeconds,
+  stepSeconds,
+}: {
+  algorithm?: string
+  sessionId?: string
+  engine?: string
+  windowSeconds?: number
+  stepSeconds?: number
+}): Promise<InferenceResponse> {
+  const params = new URLSearchParams()
+  if (algorithm) params.set('algorithm', algorithm)
+  if (sessionId) params.set('session_id', sessionId)
+  if (engine) params.set('engine', engine)
+  if (windowSeconds !== undefined)
+    params.set('window_seconds', String(windowSeconds))
+  if (stepSeconds !== undefined)
+    params.set('step_seconds', String(stepSeconds))
+  return fetch(`/api/inference?${params.toString()}`, {
+    method: 'POST',
+  }).then((r) => asJson<InferenceResponse>(r))
+}
+
+export function getResults(sessionId: string) {
+  return fetch(`/api/results?session_id=${encodeURIComponent(sessionId)}`).then(
+    (r) => asJson(r),
+  )
+}
+
+export function runBenchmark({
+  algorithm,
+  backend,
+  fixture,
+}: {
+  algorithm?: string
+  backend?: string
+  fixture?: string
+}): Promise<BenchmarkResponse> {
+  const params = new URLSearchParams()
+  if (algorithm) params.set('algorithm', algorithm)
+  if (backend) params.set('backend', backend)
+  if (fixture) params.set('fixture', fixture)
+  return fetch(`/api/research/benchmark?${params.toString()}`, {
+    method: 'POST',
+  }).then((r) => asJson<BenchmarkResponse>(r))
+}
+
+export function analyzeAnemia(): Promise<AnemiaAnalyzeResponse> {
+  return fetch('/api/anemia/analyze', { method: 'POST' }).then((r) =>
+    asJson<AnemiaAnalyzeResponse>(r),
+  )
+}
