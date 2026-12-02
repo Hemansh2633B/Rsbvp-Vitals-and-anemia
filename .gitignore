@@ -246,3 +246,6 @@ __marimo__/
 .run/
 # deployment cache: pip wheels / npm tarballs kept so a redeploy needs no network
 .cache/deploy/
+
+# Toolbox cross-check environments (separate venvs, never committed)
+tools/*-env/
