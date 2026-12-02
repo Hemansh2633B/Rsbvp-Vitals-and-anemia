@@ -75,8 +75,13 @@ class Camera:
     def open(self) -> None:
         if self._opened:
             return
-        self._cap = cv2.VideoCapture(self.source)
-        if not self._cap.isOpened():
+        try:
+            self._cap = cv2.VideoCapture(self.source)
+        except Exception as exc:  # noqa: BLE001 -- OpenCV may segfault/raise
+            self._cap = None
+            raise CameraError(
+                f"cannot open camera source {self.source!r}: {exc}") from exc
+        if self._cap is None or not self._cap.isOpened():
             self._cap = None
             raise CameraError(f"cannot open camera source {self.source!r}")
         if self.width:
