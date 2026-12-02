@@ -1,0 +1,2 @@
+# Dev / test tooling (added on top of base.txt).
+pytest>=7

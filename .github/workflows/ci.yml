@@ -3,20 +3,29 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+
 jobs:
   python:
     runs-on: ubuntu-latest
+    # RSBVP base environment is Python 3.11 (see requirements/README.md). The
+    # rPPG-Toolbox subprocess env is separate and not exercised in CI here
+    # (its NumPy 1.22 / SciPy 1.5.2 pins are incompatible with Python 3.11;
+    # that isolation is documented in requirements/README.md).
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      # opencv pinned <5: the legacy Haar face-detector path (gui/rppg_core) does not exist
-      # in opencv 5 headless builds; unpinned installs silently break it.
-      - run: python -m pip install pytest numpy scipy pandas matplotlib 'opencv-python-headless<5'
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements/base.txt
+      - run: python -m pip install --upgrade pip
+      # Install the RSBVP base runtime + dev tooling from the requirements/
+      # split rather than an ad-hoc pip list.
+      - run: python -m pip install -r requirements/base.txt -r requirements/dev.txt
       - run: python -m pytest -q
-      - run: python -m compileall -q gui research tests
+      - run: python -m compileall -q engine research tests gui
       - run: python research/backends/benchmark.py tests/fixtures/rppg_rgb_fixture.csv --backends rsbvp_native --output-dir /tmp/rsbvp_benchmark_smoke
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

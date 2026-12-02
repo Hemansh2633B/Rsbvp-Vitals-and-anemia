@@ -1,0 +1,4 @@
+# Optional CUDA stack -- NOT installed by default, UNTESTED here (no GPU).
+# Do not claim GPU compatibility without testing in the target environment.
+# torch==2.1.2+cu121
+# torchvision==0.16.2+cu121

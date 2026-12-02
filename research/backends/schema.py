@@ -27,16 +27,23 @@ _RECORD_CSV_COLUMNS = [
     "schema_version",
     "recording_id",
     "participant_id",
+    "session_id",
+    "config_id",
     "timestamp_s",
     "window_end_s",
+    "window_duration_s",
     "algorithm",
     "roi",
     "estimated_hr_bpm",
+    "measurement_available",
     "signal_quality",
     "sampling_rate_hz",
+    "engine",
+    "engine_version",
     "backend",
     "backend_version",
     "model_checkpoint",
+    "model_version",
     "configuration_hash",
     "backend_output_type",
     "pulse_signal_length",
@@ -104,6 +111,14 @@ class BenchmarkRecord:
     backend_output_type: str = "window"
     schema_version: str = BACKEND_RECORD_SCHEMA_VERSION
     backend_report: dict | None = field(default=None, repr=False, compare=False)
+    # --- Phase 3 unified-inference fields (all optional, backward-compatible) ---
+    session_id: str | None = None        # research session the record belongs to
+    config_id: str | None = None         # short config id (defaults to configuration_hash[:16])
+    measurement_available: bool = False  # True iff estimated_hr_bpm is not None
+    engine: str | None = None            # engine that produced the record (mirrors backend)
+    engine_version: str | None = None    # engine version (mirrors backend_version)
+    model_version: str | None = None     # model version (mirrors model_checkpoint for neural)
+    window_duration_s: float | None = None  # window_end_s - timestamp_s when both present
 
     def __post_init__(self):
         self.pulse_signal = _clean_pulse_signal(self.pulse_signal)
@@ -111,6 +126,21 @@ class BenchmarkRecord:
         self.sampling_rate_hz = _clean_optional_float(self.sampling_rate_hz, "sampling_rate_hz")
         self.timestamp_s = _clean_optional_float(self.timestamp_s, "timestamp_s")  # type: ignore[assignment]
         self.window_end_s = _clean_optional_float(self.window_end_s, "window_end_s")
+        # Derived defaults: never fabricate a measurement; missing stays None.
+        if self.measurement_available and self.estimated_hr_bpm is None:
+            self.measurement_available = False
+        if not self.measurement_available and self.estimated_hr_bpm is not None:
+            self.measurement_available = True
+        if self.config_id is None and self.configuration_hash:
+            self.config_id = self.configuration_hash[:16]
+        if self.engine is None and self.backend:
+            self.engine = self.backend
+        if self.engine_version is None and self.backend_version:
+            self.engine_version = self.backend_version
+        if self.model_version is None and self.model_checkpoint:
+            self.model_version = self.model_checkpoint
+        if self.window_duration_s is None and self.timestamp_s is not None and self.window_end_s is not None:
+            self.window_duration_s = self.window_end_s - self.timestamp_s
         validate_record(self)
 
     # ------------------------------------------------------------------
@@ -159,6 +189,15 @@ def validate_record(record: BenchmarkRecord) -> BenchmarkRecord:
         value = getattr(record, field_name)
         if any(ch not in _QUALITY_TOKEN_CHARS | set(" ") for ch in value):
             raise SchemaError(f"{field_name} contains unsupported characters: {value!r}")
+    for field_name in ("session_id", "config_id", "engine", "engine_version",
+                       "model_version"):
+        value = getattr(record, field_name)
+        if value is not None and any(ch not in _QUALITY_TOKEN_CHARS | set(" ") for ch in value):
+            raise SchemaError(f"{field_name} contains unsupported characters: {value!r}")
+    if not isinstance(record.measurement_available, bool):
+        raise SchemaError("measurement_available must be a boolean")
+    if record.window_duration_s is not None and not math.isfinite(record.window_duration_s):
+        raise SchemaError("window_duration_s must be a finite number when present")
     if record.timestamp_s is None or not math.isfinite(record.timestamp_s):
         raise SchemaError("timestamp_s must be a finite number (NaN/inf are not allowed)")
     if record.window_end_s is not None and record.window_end_s < record.timestamp_s:
@@ -225,22 +264,33 @@ def _fmt_optional(value: float | None) -> str:
     return f"{value:.10g}"
 
 
+def _fmt_bool(value: bool) -> str:
+    return "true" if value else "false"
+
+
 def records_to_csv_rows(records: Sequence[BenchmarkRecord]):
     for record in records:
         yield {
             "schema_version": record.schema_version,
             "recording_id": record.recording_id,
             "participant_id": record.participant_id or "",
+            "session_id": record.session_id or "",
+            "config_id": record.config_id or "",
             "timestamp_s": _fmt_optional(record.timestamp_s),
             "window_end_s": _fmt_optional(record.window_end_s),
+            "window_duration_s": _fmt_optional(record.window_duration_s),
             "algorithm": record.algorithm,
             "roi": record.roi,
             "estimated_hr_bpm": _fmt_optional(record.estimated_hr_bpm),
+            "measurement_available": _fmt_bool(record.measurement_available),
             "signal_quality": record.signal_quality,
             "sampling_rate_hz": _fmt_optional(record.sampling_rate_hz),
+            "engine": record.engine or "",
+            "engine_version": record.engine_version or "",
             "backend": record.backend,
             "backend_version": record.backend_version,
             "model_checkpoint": record.model_checkpoint or "",
+            "model_version": record.model_version or "",
             "configuration_hash": record.configuration_hash,
             "backend_output_type": record.backend_output_type,
             "pulse_signal_length": "" if record.pulse_signal is None else str(len(record.pulse_signal)),
@@ -310,22 +360,32 @@ def read_records_csv(path: str | Path) -> list[BenchmarkRecord]:
             def opt(name):
                 raw = (row.get(name) or "").strip()
                 return None if raw == "" else float(raw)
+            def opt_str(name):
+                raw = (row.get(name) or "").strip()
+                return raw or None
             try:
                 record = BenchmarkRecord(
                     schema_version=row["schema_version"],
                     recording_id=row["recording_id"],
-                    participant_id=(row.get("participant_id") or "").strip() or None,
+                    participant_id=opt_str("participant_id"),
+                    session_id=opt_str("session_id"),
+                    config_id=opt_str("config_id"),
                     timestamp_s=float(row["timestamp_s"]),
                     window_end_s=opt("window_end_s"),
+                    window_duration_s=opt("window_duration_s"),
                     algorithm=row["algorithm"],
                     roi=row["roi"],
                     pulse_signal=None,
                     estimated_hr_bpm=opt("estimated_hr_bpm"),
+                    measurement_available=(row.get("measurement_available") or "").strip().lower() == "true",
                     signal_quality=row["signal_quality"],
                     sampling_rate_hz=opt("sampling_rate_hz"),
+                    engine=opt_str("engine"),
+                    engine_version=opt_str("engine_version"),
                     backend=row["backend"],
                     backend_version=row["backend_version"],
-                    model_checkpoint=(row.get("model_checkpoint") or "").strip() or None,
+                    model_checkpoint=opt_str("model_checkpoint"),
+                    model_version=opt_str("model_version"),
                     configuration_hash=row["configuration_hash"],
                     backend_output_type=row["backend_output_type"],
                 )
