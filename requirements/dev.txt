@@ -1,2 +1,4 @@
 # Dev / test tooling (added on top of base.txt).
+# httpx2 is required by starlette.testclient (FastAPI TestClient).
 pytest>=7
+httpx2>=0.1
