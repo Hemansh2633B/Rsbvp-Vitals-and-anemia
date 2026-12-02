@@ -51,7 +51,7 @@ if str(_REPO_ROOT) not in _sys.path:
 from engine.integration.inference_service import InferenceService, InferenceRequest  # noqa: E402
 from engine.integration.config_manager import default_inference_config  # noqa: E402
 from research.backends.base import RecordingInput  # noqa: E402
-from engine.acquisition.camera import Camera  # noqa: E402
+from engine.acquisition.camera import Camera, CameraError  # noqa: E402
 from engine.acquisition.face_tracking import FaceTracker  # noqa: E402
 from engine.acquisition.roi_extraction import ROIEtractor  # noqa: E402
 

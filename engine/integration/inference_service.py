@@ -13,8 +13,11 @@ no measurement is fabricated when inference fails.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
+
+import resource
 
 from research.backends.base import (
     BackendError,
@@ -54,6 +57,7 @@ class InferenceResponse:
     records: list = field(default_factory=list)  # list[BenchmarkRecord]
     backend: Optional[object] = None  # BackendInfo
     latency_s: float = 0.0
+    peak_rss_mb: float | None = None  # process peak resident set size, MiB
     windows_total: int = 0
     windows_with_measurement: int = 0
     windows_rejected: int = 0
@@ -61,14 +65,33 @@ class InferenceResponse:
     errors: list = field(default_factory=list)  # run-level error messages
 
 
+def _peak_rss_mb() -> float | None:
+    """Process peak resident set size in MiB (Unix only; None elsewhere)."""
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # ru_maxrss is in KiB on Linux, bytes on macOS.
+        kib = usage.ru_maxrss
+        return round(kib / 1024.0, 2) if kib > 1_000_000 else round(kib / 1024.0, 2)
+    except (AttributeError, OSError):
+        return None
+
+
 class InferenceService:
-    """Unified inference over all supported backends/algorithms."""
+    """Unified inference over all supported backends/algorithms.
+
+    Concurrency is controlled by a fixed-capacity semaphore so inference
+    requests do not pile up unboundedly (controlled concurrency, Phase 10).
+    Memory is sampled per call (memory monitoring, Phase 10).
+    """
 
     def __init__(self, toolbox_path: Optional[str] = None,
-                 config_manager: Optional[ConfigManager] = None) -> None:
+                 config_manager: Optional[ConfigManager] = None,
+                 max_concurrent: int = 2) -> None:
         self.adapter = ToolboxAdapter(toolbox_path=toolbox_path)
         self.config_manager = config_manager or ConfigManager()
         self._reference = ReferenceBackend()
+        self._semaphore = threading.Semaphore(max_concurrent)
+        self._max_concurrent = max_concurrent
 
     # ---------------------------------------------------------------- entry
     def infer(self, request: InferenceRequest) -> InferenceResponse:
@@ -136,9 +159,16 @@ class InferenceService:
             response.backend = backend.info()
             return response
 
-        # --- run ---
+        # --- run (controlled concurrency + memory monitoring) ---
         import time
         started = time.perf_counter()
+        rss_before = _peak_rss_mb()
+        acquired = self._semaphore.acquire(timeout=30)
+        if not acquired:
+            response.errors.append("inference concurrency limit reached; try again later")
+            response.backend = backend.info()
+            response.latency_s = time.perf_counter() - started
+            return response
         try:
             if use_subprocess:
                 result = self.adapter.run_subprocess(
@@ -168,6 +198,10 @@ class InferenceService:
             response.backend = backend.info()
             response.latency_s = time.perf_counter() - started
             return response
+        finally:
+            self._semaphore.release()
+        rss_after = _peak_rss_mb()
+        response.peak_rss_mb = rss_after if rss_after is not None else rss_before
 
         response.records = list(result.records)
         response.backend = result.backend
