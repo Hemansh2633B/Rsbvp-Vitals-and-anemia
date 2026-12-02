@@ -41,6 +41,20 @@ from rppg_core.remote_live import (
 )
 from rppg_core.live_eval import evaluate_live_recording
 
+# Repo-root imports for the migration engine (adapts the existing backend;
+# does not duplicate routes). engine/ and research/ live at the repo root.
+import sys as _sys
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_REPO_ROOT))
+
+from engine.integration.inference_service import InferenceService, InferenceRequest  # noqa: E402
+from engine.integration.config_manager import default_inference_config  # noqa: E402
+from research.backends.base import RecordingInput  # noqa: E402
+from engine.acquisition.camera import Camera  # noqa: E402
+from engine.acquisition.face_tracking import FaceTracker  # noqa: E402
+from engine.acquisition.roi_extraction import ROIEtractor  # noqa: E402
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 RUNS_DIR = BASE_DIR / "runs"
 RUNS_DIR.mkdir(exist_ok=True)
@@ -48,6 +62,26 @@ RUNS_DIR.mkdir(exist_ok=True)
 VIDEO_SUFFIXES = {".avi", ".mp4", ".mov", ".mkv"}
 MAX_VIDEO_BYTES = 512 * 1024 * 1024
 MAX_CSV_BYTES = 20 * 1024 * 1024
+
+# --------------------------------------------------------------------------- #
+# Migration session state (Phase 9). Single-user research tool: sessions live
+# in memory for the lifetime of the process. A session owns one Camera, one
+# FaceTracker, one ROIExtractor, and the accumulated traces; inference is run
+# on demand against those traces via the unified InferenceService.
+# --------------------------------------------------------------------------- #
+
+_inference_service = InferenceService()
+_sessions: dict[str, dict] = {}
+
+
+def _new_session_id() -> str:
+    return f"sess_{uuid.uuid4().hex[:12]}"
+
+
+def _cascade_path() -> str:
+    """Absolute path to the Haar cascade (never CWD-relative)."""
+    import cv2  # noqa: PLC0415
+    return cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 
 
 def _copy_limited(upload: UploadFile, destination: Path, limit: int) -> None:
@@ -106,6 +140,317 @@ def _result_payload(run_id: str, summary: dict) -> dict:
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.get("/api/config")
+def get_config() -> dict:
+    """Engine snapshot: available backends/algorithms and their availability."""
+    return _inference_service.available_engines()
+
+
+@app.get("/api/engine/methods")
+def engine_methods(engine: str = "rsbvp_reference") -> dict:
+    """List algorithms supported by one engine (rsbvp_reference, rsbvp_toolbox_adapter)."""
+    engines = _inference_service.available_engines()
+    key = engine if engine in engines else None
+    if key is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"unknown engine {engine!r}; available: {sorted(engines)}",
+        )
+    return {
+        "engine": key,
+        "algorithms": engines[key]["algorithms"],
+        "available": engines[key]["available"],
+        "engine_version": engines[key]["engine_version"],
+    }
+
+
+@app.post("/api/session/start")
+def session_start(camera_index: int = 0) -> dict:
+    """Start a live acquisition session (camera + face tracking + ROI extraction).
+
+    Returns a session id; use /api/session/status to poll and /api/session/stop
+    to finish. Camera is opened lazily on first frame push; here we allocate
+    the tracker/extractor so configuration errors surface immediately.
+    """
+    session_id = _new_session_id()
+    try:
+        face_tracker = FaceTracker(cascade_path=_cascade_path())
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"could not initialize face tracker: {exc}",
+        ) from exc
+    camera = Camera(source=camera_index)
+    try:
+        camera.open()
+    except CameraError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    camera.start()
+    _sessions[session_id] = {
+        "camera": camera,
+        "face_tracker": face_tracker,
+        "roi_extractor": ROIEtractor(),
+        "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "camera_index": camera_index,
+    }
+    return {
+        "session_id": session_id,
+        "camera_opened": camera.is_opened(),
+        "camera_index": camera_index,
+    }
+
+
+@app.post("/api/session/stop")
+def session_stop(session_id: str) -> dict:
+    """Stop a live acquisition session and release the camera."""
+    session = _sessions.pop(session_id, None)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"session {session_id!r} not found")
+    camera: Camera = session["camera"]
+    camera.stop()
+    result: ROIExtractionResult = session["roi_extractor"].result()
+    traces = result.traces()
+    timestamps = result.sample_timestamps()
+    return {
+        "session_id": session_id,
+        "stopped": True,
+        "total_frames": result.total_frames,
+        "roi_valid_counts": result.roi_valid_counts,
+        "roi_invalid_counts": result.roi_invalid_counts,
+        "traces": {name: traces[name].tolist() for name in traces if len(traces[name])},
+        "timestamps": {name: timestamps[name].tolist() for name in timestamps},
+    }
+
+
+@app.get("/api/session/status")
+def session_status(session_id: str) -> dict:
+    """Live session status: camera, face tracking, ROI validity, sampling rate."""
+    session = _sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"session {session_id!r} not found")
+    camera: Camera = session["camera"]
+    face_tracker: FaceTracker = session["face_tracker"]
+    roi_extractor: ROIEtractor = session["roi_extractor"]
+    result = roi_extractor.result()
+    cam_status = camera.status()
+    return {
+        "session_id": session_id,
+        "camera": {
+            "opened": cam_status.opened,
+            "fps": cam_status.fps,
+            "dropped_frames": cam_status.dropped_frames,
+            "total_frames": cam_status.total_frames,
+            "buffer_size": cam_status.buffer_size,
+            "error": cam_status.error,
+        },
+        "face_tracking": {
+            "lost_consecutive": face_tracker._lost_streak,
+            "face_lost": face_tracker._lost_streak >= face_tracker.lost_consecutive_frames,
+        },
+        "roi": {
+            "total_frames": result.total_frames,
+            "valid_counts": result.roi_valid_counts,
+            "invalid_counts": result.roi_invalid_counts,
+        },
+    }
+
+
+@app.post("/api/inference")
+def inference(
+    algorithm: str = "POS",
+    session_id: str | None = None,
+    engine: str = "rsbvp_reference",
+    window_seconds: float = 12.0,
+    step_seconds: float = 6.0,
+) -> dict:
+    """Run unified inference (Phase 3).
+
+    Traces come from either a live session (session_id) or, when omitted,
+    from a default synthetic probe so the endpoint is always exercisable.
+    Returns one BenchmarkRecord per window as JSON.
+    """
+    use_subprocess = engine == "rppg_toolbox"
+    recording = None
+
+    if session_id is not None:
+        session = _sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"session {session_id!r} not found")
+        result: ROIExtractionResult = session["roi_extractor"].result()
+        roi_name = "forehead"
+        traces = result.traces()
+        timestamps = result.sample_timestamps()
+        if roi_name not in traces or len(traces[roi_name]) < 8:
+            raise HTTPException(
+                status_code=400,
+                detail=f"no usable forehead trace in session {session_id!r} "
+                       f"(need >= 8 samples, got {len(traces.get(roi_name, []))})",
+            )
+        from research.backends.base import RecordingInput as _RI  # noqa: PLC0415
+        fs = float(1.0 / _median_gap(timestamps[roi_name])) if len(timestamps[roi_name]) >= 2 else 30.0
+        recording = _RI(
+            recording_id=session_id,
+            timestamps_s=timestamps[roi_name],
+            rois={roi_name: traces[roi_name]},
+            sampling_rate_hz=fs,
+        )
+    else:
+        # No live session: run a deterministic synthetic probe so the endpoint
+        # is exercisable without a camera. Result is labelled as a probe.
+        import numpy as _np
+        rng = _np.random.default_rng(7)
+        t = _np.arange(600) / 30.0
+        pulse = _np.sin(2 * _np.pi * 1.0 * t) * 0.1 + 1.0
+        rgb = _np.stack([pulse, pulse * 0.9, pulse * 0.8], axis=1)
+        recording = RecordingInput(
+            recording_id="probe",
+            timestamps_s=t,
+            rois={"forehead": rgb},
+            sampling_rate_hz=30.0,
+        )
+
+    config = default_inference_config(
+        algorithm=algorithm,
+        engine=engine,
+        engine_version=(
+            _inference_service.adapter.info().pinned_commit
+            if use_subprocess else "1.0.0"
+        ),
+        window_seconds=window_seconds,
+        step_seconds=step_seconds,
+    )
+    req = InferenceRequest(
+        recording=recording,
+        algorithm=algorithm,
+        config=config,
+        session_id=session_id or "probe",
+        use_toolbox_subprocess=use_subprocess,
+        toolbox_backend=None,  # subprocess path requires an external toolbox backend
+    )
+    resp = _inference_service.infer(req)
+    return {
+        "session_id": session_id or "probe",
+        "algorithm": algorithm,
+        "engine": engine,
+        "windows_total": resp.windows_total,
+        "windows_with_measurement": resp.windows_with_measurement,
+        "windows_rejected": resp.windows_rejected,
+        "rejection_reasons": resp.rejection_reasons,
+        "latency_s": resp.latency_s,
+        "errors": resp.errors,
+        "records": [r.to_dict(include_waveform=False) for r in resp.records],
+    }
+
+
+@app.post("/api/research/benchmark")
+def research_benchmark(
+    algorithm: str = "POS",
+    backend: str = "rsbvp_native",
+    fixture: str = "tests/fixtures/rppg_rgb_fixture.csv",
+) -> dict:
+    """Run a standardized research benchmark on a trace fixture (Phase 6).
+
+    Delegates to research/backends/benchmark.py CLI logic in-process. No
+    datasets are downloaded; the fixture must already be present.
+    """
+    import csv
+    import numpy as _np
+    from pathlib import Path as _Path
+    from research.backends.benchmark import _read_trace  # noqa: PLC0415
+    from research.backends import registry as _registry  # noqa: PLC0415
+
+    fixture_path = _Path(fixture)
+    if not fixture_path.is_absolute():
+        fixture_path = _REPO_ROOT / fixture_path
+    if not fixture_path.exists():
+        raise HTTPException(status_code=404, detail=f"fixture not found: {fixture}")
+
+    try:
+        recording, _drop, _reference_rows = _read_trace(fixture_path, "bench-rec", None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"cannot read fixture: {exc}") from exc
+
+    try:
+        be = _registry.get_backend(backend)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    usable, reason = be.available()
+    if not usable:
+        raise HTTPException(status_code=503, detail=f"backend {backend} unavailable: {reason}")
+
+    run = be.run(recording, algorithms=[algorithm])
+    records = [r.to_dict(include_waveform=False) for r in run.records]
+    from research.backends.metrics import availability_summary  # noqa: PLC0415
+    return {
+        "fixture": str(fixture_path),
+        "backend": backend,
+        "algorithm": algorithm,
+        "records": records,
+        "availability": availability_summary(run.records),
+        "latency_s": run.latency_s,
+        "warnings": run.warnings,
+    }
+
+
+@app.post("/api/anemia/analyze")
+def anemia_analyze() -> dict:
+    """Anemia image QA (Phase 8).
+
+    Independent of the rPPG-Toolbox. Returns software QA only: image usability,
+    mask validation, and rejection reasons. No hemoglobin estimation, no
+    diagnosis, no prediction model.
+    """
+    from gui.anemia_core.image_features import assess_image  # noqa: PLC0415
+    from gui.anemia_core.quality import QA_Verdict  # noqa: PLC0415
+
+    # No image is supplied in this endpoint skeleton; return the contract
+    # and available QA checks so the frontend can drive file uploads.
+    return {
+        "module": "anemia_research",
+        "independent_of_toolbox": True,
+        "checks": [
+            "image_unreadable", "image_too_small", "expected_color_image",
+            "non_finite_pixels", "low_illumination", "overexposed",
+            "underexposed", "excessive_clipping", "low_sharpness",
+            "possible_motion_blur", "mask_missing", "mask_not_2d",
+            "mask_shape_mismatch", "mask_too_small", "mask_covers_full_frame",
+            "annotation_not_researcher_reviewed", "image_hash_mismatch",
+        ],
+        "no_claims": [
+            "hemoglobin", "diagnosis", "screening", "risk_score",
+        ],
+        "note": "Upload a conjunctiva/nailbed image with a researcher-reviewed "
+                "mask to run QA; this endpoint skeleton reports available checks only.",
+    }
+
+
+def _median_gap(timestamps) -> float:
+    import numpy as _np
+    t = _np.asarray(timestamps, dtype=float)
+    if len(t) < 2:
+        return float("nan")
+    return float(_np.median(_np.diff(t)))
+
+
+@app.get("/api/results")
+def get_results(session_id: str) -> dict:
+    """Return the latest accumulated traces + ROI accounting for a session."""
+    session = _sessions.get(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"session {session_id!r} not found")
+    result: ROIExtractionResult = session["roi_extractor"].result()
+    traces = result.traces()
+    timestamps = result.sample_timestamps()
+    return {
+        "session_id": session_id,
+        "total_frames": result.total_frames,
+        "roi_valid_counts": result.roi_valid_counts,
+        "roi_invalid_counts": result.roi_invalid_counts,
+        "traces": {name: traces[name].tolist() for name in traces},
+        "timestamps": {name: timestamps[name].tolist() for name in timestamps},
+    }
 
 
 @app.post("/api/analyze")
